@@ -228,6 +228,47 @@ async fn sse_split_server() -> (u16, tokio::sync::oneshot::Sender<()>) {
     (port, release_rest)
 }
 
+/// The complete managed daemon must use the injected endpoint (not merely
+/// the lower-level Daemon constructor). The existing control protocol should
+/// still report that same identity and never need a public lookup.
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_daemon_uses_injected_endpoint() {
+    let dir = TempDir::new("managed-run");
+    let key = iroh::SecretKey::generate();
+    let lookup = MemoryLookup::new();
+    let endpoint = test_endpoint_with(&lookup, key.clone()).await;
+    let expected = endpoint.id().to_string();
+    let key_path = dir.prefix();
+    std::fs::write(&key_path, key.to_bytes()).unwrap();
+    let socket_path = dir.0.join("managed.sock");
+    let run_socket = socket_path.clone();
+    let worker = tokio::spawn(async move {
+        crate::daemon::run_with_endpoint(
+            endpoint, IpAddr::V4(Ipv4Addr::LOCALHOST), &run_socket,
+            vec![], vec![], key_path, None, None, None, None, None, true,
+        ).await
+    });
+    let mut socket = until(5, || async {
+        tokio::net::UnixStream::connect(&socket_path).await.ok()
+    }).await;
+    let mut request = serde_json::to_vec(&Request::Key).unwrap();
+    request.push(b'\n');
+    socket.write_all(&request).await.unwrap();
+    use tokio::io::AsyncBufReadExt as _;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2),
+        tokio::io::BufReader::new(socket).read_line(&mut line)
+    ).await.unwrap().unwrap();
+    let response: Response = serde_json::from_str(&line).unwrap();
+    match response {
+        Response::Key(actual) => assert_eq!(actual, expected),
+        other => panic!("expected key, got {:?}", other),
+    }
+    worker.abort();
+    let _ = worker.await;
+}
+
 #[tokio::test]
 async fn a_granted_port_carries_bytes() {
     let port = echo_server().await;

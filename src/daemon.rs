@@ -510,6 +510,69 @@ pub async fn run(
     name: Option<String>,
     localhost_only: bool,
 ) -> Result<()> {
+    run_inner(
+        host, socket_path, accept, ports, key_path, resolver, tun,
+        socket_owner, socket_mode, name, localhost_only, None,
+    ).await
+}
+
+/// Run the existing daemon on a caller-configured Iroh endpoint.
+///
+/// The caller owns relay and address-lookup policy, and must choose the
+/// endpoint's persistent key and ALPN before binding. This entry point never
+/// constructs an N0 preset endpoint or falls back to public discovery.
+/// `key_path` must already contain the endpoint's 32-byte secret key: this
+/// prevents reusing the persisted peer/grant store with another identity.
+/// Control socket, port grants, router and shutdown are the same as `run`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_endpoint(
+    endpoint: Endpoint,
+    host: IpAddr,
+    socket_path: &Path,
+    accept: Vec<String>,
+    ports: Vec<u16>,
+    key_path: PathBuf,
+    resolver: Option<std::net::SocketAddr>,
+    tun: Option<String>,
+    socket_owner: Option<String>,
+    socket_mode: Option<String>,
+    name: Option<String>,
+    localhost_only: bool,
+) -> Result<()> {
+    // Validate before the daemon can remove or bind a socket or load grants.
+    validate_endpoint_key(&key_path, endpoint.id())?;
+    run_inner(
+        host, socket_path, accept, ports, Some(key_path), resolver, tun,
+        socket_owner, socket_mode, name, localhost_only, Some(endpoint),
+    ).await
+}
+
+fn validate_endpoint_key(path: &Path, expected: EndpointId) -> Result<()> {
+    let bytes: [u8; 32] = std::fs::read(path)
+        .context("managed endpoint key cannot be read")?
+        .try_into()
+        .map_err(|_| anyhow!("managed endpoint key must be 32 bytes"))?;
+    if SecretKey::from_bytes(&bytes).public() != expected {
+        anyhow::bail!("managed endpoint key does not match persisted daemon identity");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inner(
+    host: IpAddr,
+    socket_path: &Path,
+    accept: Vec<String>,
+    ports: Vec<u16>,
+    key_path: Option<PathBuf>,
+    resolver: Option<std::net::SocketAddr>,
+    tun: Option<String>,
+    socket_owner: Option<String>,
+    socket_mode: Option<String>,
+    name: Option<String>,
+    localhost_only: bool,
+    endpoint: Option<Endpoint>,
+) -> Result<()> {
     // The TUN backend reads a unix tun device. Say so up front rather than
     // starting without it.
     #[cfg(not(unix))]
@@ -552,7 +615,12 @@ pub async fn run(
     }
 
     let key_path = key_path.unwrap_or_else(default_key_path);
-    let daemon = Daemon::new(host, &key_path, network, name, localhost_only).await?;
+    let daemon = match endpoint {
+        Some(endpoint) => Daemon::with_endpoint(
+            endpoint, host, &key_path, network, name, localhost_only,
+        ).await?,
+        None => Daemon::new(host, &key_path, network, name, localhost_only).await?,
+    };
 
     println!("Ticket: {}", daemon.ticket());
     info!("daemon started, host={}, key={}", host, key_path.display());
@@ -714,6 +782,23 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn managed_endpoint_requires_matching_existing_key() {
+        let dir = std::env::temp_dir().join(format!("pai-sho-managed-key-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key");
+        let key = SecretKey::generate();
+        let other = SecretKey::generate();
+        assert!(validate_endpoint_key(&path, key.public()).is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, key.to_bytes()).unwrap();
+        assert!(validate_endpoint_key(&path, key.public()).is_ok());
+        assert!(validate_endpoint_key(&path, other.public()).is_err());
+        std::fs::write(&path, b"too short").unwrap();
+        assert!(validate_endpoint_key(&path, key.public()).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
